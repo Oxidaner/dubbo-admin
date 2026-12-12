@@ -39,6 +39,7 @@ import (
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
 	"github.com/apache/dubbo-admin/pkg/core/store"
+	"github.com/apache/dubbo-admin/pkg/core/store/index"
 )
 
 func init() {
@@ -228,7 +229,8 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 		item := &watchedInformer{}
 		tracked := &trackedListerWatcher{ResourceListerWatcher: lw, health: &item.health}
 		emitter := trackedEmitter{Emitter: eventBus, generation: &item.generation}
-		informer := controller.NewInformerWithOptions(tracked, emitter, resourceStore, keyFunc, controller.Options{ResyncPeriod: 0})
+		scopedStore := meshInformerStore{ResourceStore: resourceStore, mesh: cfg.ID}
+		informer := controller.NewInformerWithOptions(tracked, emitter, scopedStore, keyFunc, controller.Options{ResyncPeriod: 0})
 		if err := informer.SetWatchErrorHandler(d.markWatchError(item)); err != nil {
 			return nil, err
 		}
@@ -241,6 +243,23 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	}
 	return informers, nil
 }
+
+// A discovery informer lists a single mesh. Limit the known keys used for
+// relist tombstones even when the backing store contains other meshes.
+type meshInformerStore struct {
+	store.ResourceStore
+	mesh string
+}
+
+func (s meshInformerStore) ListKeys() []string {
+	keys, err := s.IndexKeys(index.ByMeshIndex, s.mesh)
+	if err != nil {
+		logger.Errorf("cannot list known discovery resources for mesh %q: %v", s.mesh, err)
+		return nil
+	}
+	return keys
+}
+
 func keyFunc(obj interface{}) (string, error) {
 	if r, ok := obj.(coremodel.Resource); ok {
 		return r.ResourceKey(), nil

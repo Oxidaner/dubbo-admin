@@ -182,7 +182,7 @@ func (h *Handler) ServeHTTP(mesh, serverID string, w http.ResponseWriter, r *htt
 	}
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal))
 
-	mcpServer, err := h.buildServer(r.Context(), mesh, serverID, server.Spec.Published)
+	mcpServer, err := h.buildServer(mesh, serverID, server.Spec.Published)
 	if err != nil {
 		http.Error(w, "MCP server is unavailable", http.StatusServiceUnavailable)
 		return
@@ -289,7 +289,7 @@ func (h *Handler) authenticateAPIKey(mesh, serverID, token string) (MCPPrincipal
 	}, nil
 }
 
-func (h *Handler) buildServer(ctx context.Context, mesh, serverID string, published *meshproto.MCPPublishedSnapshot) (*mcp.Server, error) {
+func (h *Handler) buildServer(mesh, serverID string, published *meshproto.MCPPublishedSnapshot) (*mcp.Server, error) {
 	if published == nil || published.Snapshot == nil {
 		return nil, errors.New("published MCP snapshot is missing")
 	}
@@ -326,15 +326,16 @@ func (h *Handler) buildServer(ctx context.Context, mesh, serverID string, publis
 		if _, ok := visibleByID[publishedTool.ToolId]; !ok {
 			continue
 		}
+		operation := publishedTool.Operation
+		identity := availability.Identity{
+			Mesh:        mesh,
+			ServiceName: operation.ServiceName,
+			Group:       operation.Group,
+			Version:     operation.Version,
+		}
 		compiled, err := h.compileTool(mesh, serverID, published.Revision, publishedTool, metadata)
 		if err != nil {
-			identity := availability.Identity{
-				Mesh:        mesh,
-				ServiceName: publishedTool.Operation.ServiceName,
-				Group:       publishedTool.Operation.Group,
-				Version:     publishedTool.Operation.Version,
-			}
-			if result, ok := h.availability.Get(identity, publishedTool.Operation.Protocol); ok &&
+			if result, ok := h.availability.Get(identity, operation.Protocol); ok &&
 				(result.State == availability.Unknown ||
 					(result.State == availability.Inactive && h.availability.Visible(result, snapshot.Now))) {
 				compiled = &compiledTool{
@@ -350,12 +351,18 @@ func (h *Handler) buildServer(ctx context.Context, mesh, serverID string, publis
 				continue
 			}
 		}
-		h.addTool(ctx, server, mesh, compiled)
+		// Prefer the interface directory when this exact binding has a live
+		// interface registration. The SDK still owns routing and Provider selection.
+		registryMode := constant.RegistryTypeService
+		if snapshot.HasAvailableInterfaceRegistration(identity, operation.Protocol) {
+			registryMode = constant.RegistryTypeInterface
+		}
+		h.addTool(server, mesh, registryMode, compiled)
 	}
 	return server, nil
 }
 
-func (h *Handler) addTool(ctx context.Context, server *mcp.Server, mesh string, compiled *compiledTool) {
+func (h *Handler) addTool(server *mcp.Server, mesh, registryMode string, compiled *compiledTool) {
 	published := compiled.published
 	inputSchema := map[string]any{"type": "object"}
 	if published.InputSchema != nil {
@@ -372,11 +379,11 @@ func (h *Handler) addTool(ctx context.Context, server *mcp.Server, mesh string, 
 		},
 	}
 	server.AddTool(tool, func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return h.callTool(callCtx, mesh, compiled, req)
+		return h.callTool(callCtx, mesh, registryMode, compiled, req)
 	})
 }
 
-func (h *Handler) callTool(ctx context.Context, mesh string, compiled *compiledTool, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (h *Handler) callTool(ctx context.Context, mesh, registryMode string, compiled *compiledTool, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if !compiled.callable {
 		return toolError(&invocation.CallError{
 			Outcome:  invocation.NotExecuted,
@@ -407,7 +414,7 @@ func (h *Handler) callTool(ctx context.Context, mesh string, compiled *compiledT
 	if compiled.published.TimeoutEnabled {
 		timeout = time.Duration(compiled.published.TimeoutMillis) * time.Millisecond
 	}
-	value, err := h.invoker.Call(ctx, mesh, config, constant.RegistryTypeService, compiled.contract.Operation, args, timeout)
+	value, err := h.invoker.Call(ctx, mesh, config, registryMode, compiled.contract.Operation, args, timeout)
 	if err != nil {
 		return toolError(err), nil
 	}
